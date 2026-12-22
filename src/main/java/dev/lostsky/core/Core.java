@@ -155,13 +155,31 @@ public class Core implements ClientModInitializer {
     public static int pearlKey = GLFW.GLFW_KEY_Z;
     public static int pearlMinHeight = 0;     // tenths of a block above player feet (0 = no dead zone)
 
-    // Freecam (client-side camera)
+    // Freecam (client-side camera). The camera owns the rotation, the body follows it.
     public static boolean freecamOn = false;
     public static int freecamKey = GLFW.GLFW_KEY_UNKNOWN;
-    public static int freecamSpeed = 10; // tenths of a block per tick
+    public static int freecamSpeed = 10;              // tenths of a block per tick
+    public static boolean freecamFreeze = false;      // also hold the player in place
     public static double freecamX, freecamY, freecamZ;
     public static float freecamYaw, freecamPitch;
     private static double freecamPrevX, freecamPrevY, freecamPrevZ;
+    private static float freecamPrevYaw, freecamPrevPitch;
+
+    private static double camLerp(double a, double b, float t) { return a + (b - a) * t; }
+
+    public static double freecamRX(float pt) { return camLerp(freecamPrevX, freecamX, pt); }
+    public static double freecamRY(float pt) { return camLerp(freecamPrevY, freecamY, pt); }
+    public static double freecamRZ(float pt) { return camLerp(freecamPrevZ, freecamZ, pt); }
+
+    public static float freecamRYaw(float pt) {
+        float d = freecamYaw - freecamPrevYaw;
+        while (d > 180f) d -= 360f;
+        while (d < -180f) d += 360f;
+        return freecamPrevYaw + d * pt;
+    }
+
+    public static float freecamRPitch(float pt) { return (float) camLerp(freecamPrevPitch, freecamPitch, pt); }
+
     public static int triggerKey = GLFW.GLFW_KEY_UNKNOWN; // -1 = no key
     public static int destructKey = GLFW.GLFW_KEY_UNKNOWN;
 
@@ -202,11 +220,14 @@ public class Core implements ClientModInitializer {
     // stun slam runs over two ticks: the axe click goes out first, the mace click follows on the next tick
     private int slamStage = 0;
     private Player slamTarget = null;
+    private static float peakFall = 0f;
+    private static int peakFallTicks = 0;
     private static final float SLAM_MIN_FALL = 2.0F;   // mace needs > 1.5, keep a margin for the extra tick
     private static final int AXE_LOCKOUT = 2;          // ticks to wait for the server to drop the shield
     private static final int SLAM_LOCKOUT = 5;
     private static final int SLAM_WINDOW = 3;         // extra ticks allowed for the aim to come back
     private static final double HIT_DIST = 3.0, HIT_MARGIN = 0.35;
+    private static final double REACH_CAP = 4.5;
 
     // Triggerbot: always skip lobby/safezone players; skip damage-immunity frames when Skip immune is on.
     private static boolean triggerBlocked(Entity e) {
@@ -656,7 +677,8 @@ public class Core implements ClientModInitializer {
         EntityHitResult ch = combatHit(mc);
         boolean aimed = ch != null && ch.getEntity() == target;
         if (!aimed) {
-            if (landingSoon(mc)) {
+            // webs hold you in the air, so the ground is not a reason to give up while inside one
+            if (!inWeb(mc) && landingSoon(mc)) {
                 slamStage = 0;
                 slamTarget = null;
             } else {
@@ -679,11 +701,11 @@ public class Core implements ClientModInitializer {
 
     // Effective combat range used by assists when Reach is on, otherwise vanilla 3.0
     private static double combatRange() {
-        return rgOn ? Math.max(3.0, rgDist / 10.0) : 3.0;
+        return rgOn ? Math.min(REACH_CAP, Math.max(3.0, rgDist / 10.0)) : 3.0;
     }
 
     private static double combatExpand() {
-        return hbOn ? Math.max(0.0, hbPad / 10.0) : 0.0;
+        return hbOn ? Math.min(0.5, Math.max(0.0, hbPad / 10.0)) : 0.0;
     }
 
     // Prefer the game's own crosshair when it already lands on a valid target inside range.
@@ -698,7 +720,7 @@ public class Core implements ClientModInitializer {
         if (mc.player == null || mc.level == null) return null;
         double range = combatRange();
         // small margin for normal aim jitter; keep tight to avoid ghost hits
-        double expand = combatExpand() + 0.08;
+        double expand = combatExpand() + 0.02;
         EntityHitResult found = pickExpanded(mc, range, expand, ignoreSafezone);
         if (found != null && !blocked(found.getEntity(), ignoreSafezone)) return found;
         if (mc.hitResult instanceof EntityHitResult eh) {
@@ -724,19 +746,16 @@ public class Core implements ClientModInitializer {
 
     private static Method clipMethod;
 
-    private static boolean canSeePoint(Minecraft mc, Vec3 start, Vec3 point) {
+    // Line of sight from the eyes to a point. Fails closed: a broken pick never becomes a free hit.
+    private static boolean losClear(Minecraft mc, Vec3 from, Vec3 to) {
+        if (mc.player == null) return false;
         try {
-            if (clipMethod == null) {
-                clipMethod = mc.level.getClass().getMethod("clip", ClipContext.class);
-            }
-            Object hit = clipMethod.invoke(mc.level,
-                    new ClipContext(start, point, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, mc.player));
-            if (hit instanceof HitResult hr) {
-                if (hr.getType() == HitResult.Type.MISS) return true;
-                return hr.getLocation().distanceToSqr(point) <= 0.09;
-            }
-        } catch (Throwable ignored) {}
-        return true;
+            HitResult r = mc.player.pick(Math.max(1.0, from.distanceTo(to)), 1.0F, false);
+            if (r == null || r.getType() == HitResult.Type.MISS) return true;
+            return r.getLocation().distanceToSqr(to) <= 0.09;
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
     private static EntityHitResult pickExpanded(Minecraft mc, double range, double expand, boolean ignoreSafezone) {
@@ -769,22 +788,13 @@ public class Core implements ClientModInitializer {
             Vec3 hit = opt.get();
             double d = start.distanceTo(hit);
             if (d > range + 0.001) continue;
-            // For expanded hits, verify LOS to the actual hit point and to the real entity body.
-            // Prevents corner/wall ghost hits in multiplayer.
-            if (expand > 0.01) {
-                if (!canSeePoint(mc, start, hit)) continue;
-                AABB real = e.getBoundingBox();
-                Vec3 center = real.getCenter();
-                Vec3 mid = new Vec3(center.x, real.minY + real.getYsize() * 0.5, center.z);
-                double eyeH = Math.min(real.getYsize() - 0.1, e.getEyeHeight());
-                Vec3 eyes = new Vec3(center.x, real.minY + Math.max(0.2, eyeH), center.z);
-                Vec3 feet = new Vec3(center.x, real.minY + 0.15, center.z);
-                boolean bodyVisible = canSeePoint(mc, start, center)
-                        || canSeePoint(mc, start, mid)
-                        || canSeePoint(mc, start, eyes)
-                        || canSeePoint(mc, start, feet);
-                if (!bodyVisible) continue;
-            }
+            // Every candidate must be visible: first the hit point, then the real body, so a
+            // corner or wall never turns into a hit in multiplayer.
+            if (!losClear(mc, start, hit)) continue;
+            AABB real = e.getBoundingBox();
+            Vec3 centre = real.getCenter();
+            Vec3 torso = new Vec3(centre.x, real.minY + real.getYsize() * 0.5, centre.z);
+            if (!losClear(mc, start, centre) && !losClear(mc, start, torso) && !losClear(mc, start, hit)) continue;
             if (d < bestDist) {
                 bestDist = d;
                 best = e;
@@ -795,9 +805,10 @@ public class Core implements ClientModInitializer {
         return new EntityHitResult(best, bestLoc);
     }
 
-    // Writes the extended reach into the vanilla attribute and grows live bounding boxes,
-    // then if the normal crosshair still missed, hits the expanded target ourselves.
+    // Writes the extended reach into the vanilla attribute, then if the normal crosshair still
+    // missed, hits the expanded target ourselves.
     private static double savedReach = -1;
+    private static double lastApplied = -1;
     private static boolean swungThisTick = false;
     private static void applyRange(Minecraft mc) {
         if (mc.player == null) return;
@@ -824,10 +835,16 @@ public class Core implements ClientModInitializer {
             Method setBase = inst.getClass().getMethod("setBaseValue", double.class);
             if (rgOn) {
                 if (savedReach < 0) savedReach = (Double) getBase.invoke(inst);
-                setBase.invoke(inst, Math.max(3.0, rgDist / 10.0));
+                double want = Math.min(REACH_CAP, Math.max(3.0, rgDist / 10.0));
+                // only write when the value actually moved, so the attribute is not spammed per tick
+                if (Math.abs(want - lastApplied) > 1.0E-4) {
+                    setBase.invoke(inst, want);
+                    lastApplied = want;
+                }
             } else if (savedReach >= 0) {
                 setBase.invoke(inst, savedReach);
                 savedReach = -1;
+                lastApplied = -1;
             }
         } catch (Throwable ignored) {
         }
@@ -842,8 +859,8 @@ public class Core implements ClientModInitializer {
         if (mc.player == null || mc.level == null || mc.gameMode == null) return;
         if (!hbOn && !rgOn) return;
         if (mc.gui.screen() != null || !mc.isWindowActive()) return;
-        double range = rgOn ? Math.max(3.0, rgDist / 10.0) : 3.0;
-        double expand = hbOn ? Math.max(0.0, hbPad / 10.0) : 0.0;
+        double range = combatRange();
+        double expand = combatExpand();
         EntityHitResult hit = pickExpanded(mc, range, expand);
         if (hit == null || hit.getEntity() == null) return;
         boolean vanilla = mc.hitResult instanceof EntityHitResult eh && eh.getEntity() == hit.getEntity();
@@ -862,14 +879,14 @@ public class Core implements ClientModInitializer {
         double len = toHit.length();
         if (len > 1.0E-6) {
             double dot = toHit.normalize().dot(mc.player.getViewVector(1.0F));
-            // Only auto-attack when aim is very close to the target (prevents ghost hits in multiplayer).
-            if (dot < 0.9995) return;
+            // the ray already intersects the box, so a loose aim check is enough here
+            if (dot < 0.995) return;
         }
         // Extra multiplayer safety: require LOS to real entity body before auto-attacking.
         AABB real = living.getBoundingBox();
         Vec3 c = real.getCenter();
         Vec3 body = new Vec3(c.x, real.minY + real.getYsize() * 0.5, c.z);
-        if (!canSeePoint(mc, mc.player.getEyePosition(), body) && !canSeePoint(mc, mc.player.getEyePosition(), c)) return;
+        if (!losClear(mc, mc.player.getEyePosition(), body) && !losClear(mc, mc.player.getEyePosition(), c)) return;
         mc.gameMode.attack(mc.player, living);
         mc.player.swing(InteractionHand.MAIN_HAND);
         swungThisTick = true;
@@ -993,6 +1010,14 @@ public class Core implements ClientModInitializer {
             return;
         }
 
+        // remembered fall height: webs, lag and the landing tick all reset fallDistance too early
+        if (mc.player.onGround()) {
+            if (++peakFallTicks > 2) peakFall = 0f;
+        } else {
+            peakFallTicks = 0;
+            peakFall = (float) Math.max(peakFall, mc.player.fallDistance);
+        }
+
         // not pointing at a blocking player (shield broke, lowered, or looked away)
         EntityHitResult hit = combatHit(mc);
         if (!enabled || mc.gui.screen() != null
@@ -1040,10 +1065,12 @@ public class Core implements ClientModInitializer {
         // no delay while falling, there is only a tick or so to land the hit
         long now = System.currentTimeMillis();
         if (now - swapAt < swapDelay) return;
-        if (axeSpam ? now < nextAxeAt : lockout > 0) return;
+        // one timer for both modes; the lockout is only a fallback outside spam mode
+        if (now < nextAxeAt) return;
+        if (!axeSpam && lockout > 0) return;
         if (!falling && waited++ < delayTicks) return;
 
-        int mace = slamOn && falling && mc.player.fallDistance > 1.5F
+        int mace = slamOn && falling && smashHeight(mc) > 1.5F
                 ? findSlot(mc, s -> s.is(Items.MACE)) : -1;
         if (mace != -1) {
             // stun slam: axe and mace go out in the same tick, back to back (well under 1 ms apart),
@@ -1062,8 +1089,8 @@ public class Core implements ClientModInitializer {
             lockout = AXE_LOCKOUT; // just long enough for the server to drop the shield
         }
         waited = 0;
-        nextAxeAt = now + spamDelay;
-        if (axeSpam) lockout = 0;
+        // jittered by up to 12 ms so the swing never locks onto the tick boundary
+        nextAxeAt = axeSpam ? now + Math.max(20, spamDelay) + (long) (Math.random() * 12) : 0L;
     }
 
     // swap to spear and jab, then swap back on the next tick.
@@ -1499,8 +1526,23 @@ public class Core implements ClientModInitializer {
         return -1;
     }
 
+    // height the smash is judged on: live fall or the remembered peak, webs and lag reset it early
+    private static float smashHeight(Minecraft mc) {
+        return (float) Math.max(mc.player.fallDistance, peakFall);
+    }
+
+    private static boolean inWeb(Minecraft mc) {
+        try {
+            return mc.level.getBlockState(mc.player.blockPosition()).is(Blocks.COBWEB);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     private static boolean isFalling(Minecraft mc) {
-        return mc.player.fallDistance > 1.5 && !mc.player.onGround() && !mc.player.isFallFlying();
+        var p = mc.player;
+        if (p.onGround() || p.isFallFlying() || p.isInWater() || p.onClimbable()) return false;
+        return smashHeight(mc) > 1.5F;
     }
 
     // holding a mace, falling, aiming at someone: smash
@@ -1568,7 +1610,7 @@ public class Core implements ClientModInitializer {
             double len = toHit.length();
             if (len <= 1.0E-6) return;
             double dot = toHit.normalize().dot(mc.player.getViewVector(1.0F));
-            if (dot < 0.9995) return; // prevent ghost hits: require very close aim
+            if (dot < 0.995) return; // prevent ghost hits: require very close aim
         }
         if (aimed) {
             press(mc, mc.options.keyAttack);
@@ -1767,11 +1809,11 @@ public class Core implements ClientModInitializer {
                 double len = toHit.length();
                 if (len > 1.0E-6) {
                     double dot = toHit.normalize().dot(mc.player.getViewVector(1.0F));
-                    if (dot < 0.9992) return;
+                    if (dot < 0.995) return;
                 }
                 AABB real = target.getBoundingBox();
                 Vec3 c = real.getCenter();
-                if (!canSeePoint(mc, mc.player.getEyePosition(), c) && !canSeePoint(mc, mc.player.getEyePosition(), hit.getLocation())) return;
+                if (!losClear(mc, mc.player.getEyePosition(), c) && !losClear(mc, mc.player.getEyePosition(), hit.getLocation())) return;
             }
             mc.gameMode.attack(mc.player, target);
             mc.player.swing(InteractionHand.MAIN_HAND);
@@ -1805,79 +1847,90 @@ public class Core implements ClientModInitializer {
     public static void toggleFreecam(Minecraft mc) {
         if (mc == null || mc.player == null) return;
         freecamOn = !freecamOn;
-        if (freecamOn) {
-            Vec3 camPos = null;
-            try {
-                // Try common mappings; fall back to player eye position.
-                Object cam = mc.gameRenderer.getClass().getMethod("getMainCamera").invoke(mc.gameRenderer);
-                if (cam != null) {
-                    Object pos = cam.getClass().getMethod("getPosition").invoke(cam);
-                    if (pos instanceof Vec3 v) camPos = v;
-                }
-            } catch (Throwable ignored) {}
-            if (camPos == null) camPos = mc.player.getEyePosition();
-            freecamX = camPos.x;
-            freecamY = camPos.y;
-            freecamZ = camPos.z;
-            freecamPrevX = freecamX;
-            freecamPrevY = freecamY;
-            freecamPrevZ = freecamZ;
-            freecamYaw = mc.player.getYRot();
-            freecamPitch = mc.player.getXRot();
-        }
+        if (!freecamOn) return;
+        Vec3 at = mc.player.getEyePosition();
+        try {
+            Object cam = mc.gameRenderer.getClass().getMethod("getMainCamera").invoke(mc.gameRenderer);
+            if (cam != null) {
+                Object pos = cam.getClass().getMethod("getPosition").invoke(cam);
+                if (pos instanceof Vec3 v) at = v;
+            }
+        } catch (Throwable ignored) {}
+        freecamX = freecamPrevX = at.x;
+        freecamY = freecamPrevY = at.y;
+        freecamZ = freecamPrevZ = at.z;
+        freecamYaw = freecamPrevYaw = mc.player.getYRot();
+        freecamPitch = freecamPrevPitch = mc.player.getXRot();
     }
 
     private static void freecamTick(Minecraft mc) {
-        if (!freecamOn || mc == null || mc.player == null) return;
-        if (mc.gui.screen() != null) return;
+        if (!freecamOn || mc == null || mc.player == null || mc.level == null) return;
+
         freecamPrevX = freecamX;
         freecamPrevY = freecamY;
         freecamPrevZ = freecamZ;
-        freecamYaw = mc.player.getYRot();
-        freecamPitch = mc.player.getXRot();
+        freecamPrevYaw = freecamYaw;
+        freecamPrevPitch = freecamPitch;
 
-        double speed = Math.max(0.1, freecamSpeed / 10.0);
-        float yawRad = (float) Math.toRadians(freecamYaw);
-        float pitchRad = (float) Math.toRadians(freecamPitch);
+        // the mouse delta the game just applied to the body is taken over by the camera, then the
+        // body is put back on the camera rotation so aim, movement and packets stay coherent
+        float dYaw = mc.player.getYRot() - freecamYaw;
+        float dPitch = mc.player.getXRot() - freecamPitch;
+        while (dYaw > 180f) dYaw -= 360f;
+        while (dYaw < -180f) dYaw += 360f;
+        freecamYaw += dYaw;
+        while (freecamYaw > 180f) freecamYaw -= 360f;
+        while (freecamYaw < -180f) freecamYaw += 360f;
+        freecamPitch = Math.max(-90f, Math.min(90f, freecamPitch + dPitch));
 
-        double forwardX = -Math.sin(yawRad) * Math.cos(pitchRad);
-        double forwardY = -Math.sin(pitchRad);
-        double forwardZ = Math.cos(yawRad) * Math.cos(pitchRad);
-        double leftX = -Math.sin(yawRad - Math.PI / 2.0);
-        double leftZ = Math.cos(yawRad - Math.PI / 2.0);
+        if (mc.gui.screen() == null) {
+            double speed = Math.max(0.1, freecamSpeed / 10.0);
+            if (mc.options.keySprint.isDown()) speed *= 2.5;
 
-        double dx = 0, dy = 0, dz = 0;
-        if (mc.options.keyUp.isDown()) { dx += forwardX; dy += forwardY; dz += forwardZ; }
-        if (mc.options.keyDown.isDown()) { dx -= forwardX; dy -= forwardY; dz -= forwardZ; }
-        if (mc.options.keyLeft.isDown()) { dx += leftX; dz += leftZ; }
-        if (mc.options.keyRight.isDown()) { dx -= leftX; dz -= leftZ; }
-        if (mc.options.keyJump.isDown()) { dy += 1.0; }
-        if (mc.options.keyShift.isDown()) { dy -= 1.0; }
+            float yawRad = (float) Math.toRadians(freecamYaw);
+            float pitchRad = (float) Math.toRadians(freecamPitch);
+            double fwdX = -Math.sin(yawRad) * Math.cos(pitchRad);
+            double fwdY = -Math.sin(pitchRad);
+            double fwdZ = Math.cos(yawRad) * Math.cos(pitchRad);
+            double leftX = -Math.sin(yawRad - Math.PI / 2.0);
+            double leftZ = Math.cos(yawRad - Math.PI / 2.0);
 
-        double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
-        if (len > 1.0E-6) {
-            dx = dx / len * speed;
-            dy = dy / len * speed;
-            dz = dz / len * speed;
-            freecamX += dx;
-            freecamY += dy;
-            freecamZ += dz;
+            double dx = 0, dy = 0, dz = 0;
+            if (mc.options.keyUp.isDown()) { dx += fwdX; dy += fwdY; dz += fwdZ; }
+            if (mc.options.keyDown.isDown()) { dx -= fwdX; dy -= fwdY; dz -= fwdZ; }
+            if (mc.options.keyLeft.isDown()) { dx += leftX; dz += leftZ; }
+            if (mc.options.keyRight.isDown()) { dx -= leftX; dz -= leftZ; }
+            if (mc.options.keyJump.isDown()) dy += 1.0;
+            if (mc.options.keyShift.isDown()) dy -= 1.0;
+
+            double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+            if (len > 1.0E-6) {
+                freecamX += dx / len * speed;
+                freecamY += dy / len * speed;
+                freecamZ += dz / len * speed;
+            }
+            freecamY = Math.max(-128.0, Math.min(384.0, freecamY));
         }
 
-        // Best-effort: keep local player from drifting while freecam is active.
-        try {
-            mc.player.setDeltaMovement(0, 0, 0);
-            Object input = mc.player.input;
-            if (input != null) {
-                Class<?> c = input.getClass();
-                for (String f : new String[]{"leftImpulse", "forwardImpulse"}) {
-                    try { c.getField(f).setFloat(input, 0f); } catch (Throwable ignored) {}
-                }
-                for (String f : new String[]{"up", "down", "left", "right", "jumping", "shiftKeyDown"}) {
-                    try { c.getField(f).setBoolean(input, false); } catch (Throwable ignored) {}
-                }
-            }
-        } catch (Throwable ignored) {}
+        mc.player.setYRot(freecamYaw);
+        mc.player.setXRot(freecamPitch);
+        mc.player.setYHeadRot(freecamYaw);
+        mc.player.yRotO = freecamYaw;
+        mc.player.xRotO = freecamPitch;
+        mc.player.yHeadRotO = freecamYaw;
+        if (freecamFreeze) mc.player.setDeltaMovement(0, 0, 0);
+        blankInput(mc.player.input);
+    }
+
+    private static void blankInput(Object input) {
+        if (input == null) return;
+        Class<?> c = input.getClass();
+        for (String f : new String[]{"leftImpulse", "forwardImpulse", "left", "forward", "right", "back"}) {
+            try { c.getField(f).setFloat(input, 0f); } catch (Throwable ignored) {}
+        }
+        for (String f : new String[]{"up", "down", "left", "right", "jumping", "shiftKeyDown", "jump", "shift"}) {
+            try { c.getField(f).setBoolean(input, false); } catch (Throwable ignored) {}
+        }
     }
 
     private void switchBack(Minecraft mc) {

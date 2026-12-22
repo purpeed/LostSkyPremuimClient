@@ -26,6 +26,8 @@ import net.minecraft.network.chat.Component;
 // the Cleanup tab holds its options and the self destruct button.
 // Left click toggles a module, right click (or the + / - at the right) opens its settings.
 // Every motion runs on the shared approach clock so it is identical at any frame rate.
+// Layout is cached and only rebuilt when something actually changed, so a frame costs drawing and
+// nothing else.
 public class Menu extends Screen {
     // palette
     // AMOLED palette: true black, silver hairlines, one silver accent.
@@ -174,6 +176,7 @@ public class Menu extends Screen {
                                     v -> v / 10.0 + Text.s("YmxvY2tz"))),
                     mod(Text.s("RnJlZWNhbQ=="), () -> Core.freecamOn, () -> Core.toggleFreecam(Minecraft.getInstance()),
                             new Bind(Text.s("S2V5YmluZA=="), () -> Core.freecamKey, v -> Core.freecamKey = v),
+                            check(Text.s("RnJlZXplIHBsYXllcg=="), () -> Core.freecamFreeze, () -> Core.freecamFreeze = !Core.freecamFreeze),
                             new Slider(Text.s("U3BlZWQ="), () -> Core.freecamSpeed, v -> Core.freecamSpeed = v, 1, 50, 1,
                                     v -> String.format(Text.s("JS4xZg=="), v / 10.0))))),
             new Category(Text.s("UmVuZGVy"), List.of(
@@ -228,6 +231,20 @@ public class Menu extends Screen {
     }
 
     private int page = PAGE_MODULES;
+
+    // ---- layout cache --------------------------------------------------------------------------
+
+    private boolean dirty = true;
+    private int lastW = -1, lastH = -1;
+    private float[] hoverT = new float[0];
+    private final float[] barHover = new float[BAR.length];
+    private final float[] barOn = new float[BAR.length];
+    private Slider pill;
+    private String pillText = Text.s("");
+    private int pillX, pillY, pillW;
+    private float pillA;
+
+    private void markDirty() { dirty = true; }
 
     // ---- layout --------------------------------------------------------------------------------
 
@@ -294,7 +311,12 @@ public class Menu extends Screen {
         return height - (compact() ? 14 : 20);
     }
 
+    // rebuilt only when the page, the size or a mutation marked it dirty
     private void layout() {
+        if (!dirty && width == lastW && height == lastH) return;
+        dirty = false;
+        lastW = width;
+        lastH = height;
         panels.clear();
         hits.clear();
         cfgHits.clear();
@@ -303,6 +325,7 @@ public class Menu extends Screen {
             case PAGE_DESTRUCT -> layoutDestruct();
             default -> layoutModules();
         }
+        if (hoverT.length < hits.size()) hoverT = new float[hits.size() + 16];
     }
 
     private void layoutModules() {
@@ -430,7 +453,7 @@ public class Menu extends Screen {
         layout();
         float intro = Paint.easeOut(Math.min(1f, (System.currentTimeMillis() - openedAt) / 240f));
         g.fillGradient(0, 0, width, height, alpha(BG_TOP, intro), alpha(BG_BOTTOM, intro));
-        Paint.dots(g, 0, 0, width, height, 26, alpha(0xFFFFFFFF, 0.03f * intro));
+        Paint.dots(g, 0, 0, width, height, 32, alpha(0xFFFFFFFF, 0.03f * intro));
         Paint.vignette(g, width, height, Math.round(70 * intro));
 
         drawHeader(g, intro);
@@ -491,8 +514,10 @@ public class Menu extends Screen {
             boolean hover = inside(mx, my, slots[i][0], y, slots[i][1], y + BAR_H);
             boolean tab = i == 0 || i == 1 || i == 4;
             boolean on = tab && i == tabIndex();
-            float ha = anim("bar:" + i, hover && !on, 0.30f);
-            float oa = anim("baron:" + i, on, 0.26f);
+            barHover[i] = Paint.approach(barHover[i], hover && !on ? 1f : 0f, animDt, 0.30f);
+            barOn[i] = Paint.approach(barOn[i], on ? 1f : 0f, animDt, 0.26f);
+            float ha = barHover[i];
+            float oa = barOn[i];
             String label = i == 3 && System.currentTimeMillis() - savedAt < 1200 ? Text.s("U2F2ZWQh") : BAR[i];
             int color = lerpColor(TEXT_DIM, 0xFFFFFFFF, Math.max(ha, oa));
             int tx = slots[i][0] + (slots[i][1] - slots[i][0] - Ui.width(font, label)) / 2;
@@ -542,18 +567,30 @@ public class Menu extends Screen {
             }
         }
 
-        for (Hit h : hits) {
+        // hover is carried per row on its own value, so scrolling under the cursor no longer flickers
+        for (int i = 0; i < hits.size(); i++) {
+            Hit h = hits.get(i);
             boolean hover = inside(mx, my, h.x1(), h.y1(), h.x2(), h.y2());
-            if (h.set() == null) drawModule(g, h, hover);
-            else drawSetting(g, h, hover, mx);
+            hoverT[i] = Paint.approach(hoverT[i], hover ? 1f : 0f, animDt, 0.30f);
+            if (h.set() == null) drawModule(g, h, hoverT[i]);
+            else drawSetting(g, h, hoverT[i], mx);
+        }
+
+        // the value pill is drawn last so no row below can overdraw it
+        pillA = Paint.approach(pillA, dragging != null ? 1f : 0f, animDt, 0.22f);
+        if (pill != null && pillA > 0.02f) {
+            Paint.shadow(g, pillX - 4 - pillW, pillY - 10, pillX - 1, pillY, 2, 0, 1, 0x30);
+            Paint.round(g, pillX - 4 - pillW, pillY - 10, pillX - 1, pillY, alpha(0xFFF1F1F3, pillA));
+            Ui.draw(g, font, pillText, pillX - 2 - pillW + 3, pillY - 8, alpha(0xFF07070A, pillA), false);
+        } else if (dragging == null) {
+            pill = null;
         }
     }
 
-    private void drawModule(GuiGraphicsExtractor g, Hit h, boolean hover) {
+    private void drawModule(GuiGraphicsExtractor g, Hit h, float ha) {
         Module m = h.mod();
         boolean on = m.on().get();
         boolean open = OPEN.contains(m.name());
-        float ha = anim("mod:" + m.name(), hover, 0.35f);
         float ea = anim("en:" + m.name(), on, 0.28f);
         float fa = anim("flash:" + m.name(), on, 0.16f);
         // enabled tint + a bright flash the moment it comes on
@@ -596,9 +633,8 @@ public class Menu extends Screen {
         Ui.draw(g, font, Ui.fit(font, m.name(), h.x2() - h.x1() - 18 - signW), h.x1() + 12, h.y1() + 3, color, false);
     }
 
-    private void drawSetting(GuiGraphicsExtractor g, Hit h, boolean hover, int mx) {
+    private void drawSetting(GuiGraphicsExtractor g, Hit h, float ha, int mx) {
         String owner = h.mod() == null ? "cleanup" : h.mod().name();
-        float ha = anim("set:" + owner + ":" + h.set().name(), hover, 0.35f);
         float openA = h.mod() == null ? 1f : anim("open:" + owner, OPEN.contains(h.mod().name()), 0.32f);
         g.fill(h.x1(), h.y1(), h.x2(), h.y2(), alpha(SETTINGS_BG, openA));
         if (ha > 0.01f) {
@@ -633,8 +669,9 @@ public class Menu extends Screen {
             int v = sl.get().getAsInt();
             float t = (v - sl.min()) / (float) (sl.max() - sl.min());
             int ly = by2 - 2;
+            // a softer follow while dragging, so the fill glides instead of snapping under the cursor
             float sn = Paint.approach(ANIM.getOrDefault("slv:" + owner + ":" + sl.name(), t), t,
-                    dragging == sl ? 1f : animDt, 0.30f);
+                    animDt, dragging == sl ? 0.55f : 0.30f);
             ANIM.put("slv:" + owner + ":" + sl.name(), sn);
             int fx = bx1 + Math.round(sn * (bx2 - bx1));
             g.fill(bx1, ly, bx2, by2, alpha(lerpColor(0xFF26262B, 0xFF33333A, Math.max(ha, dragging == sl ? 1f : 0f)), openA));
@@ -650,9 +687,11 @@ public class Menu extends Screen {
             int vw = Ui.width(font, val);
             Ui.draw(g, font, Ui.fit(font, sl.name(), bx2 - bx1 - vw - 14), bx1 + 4, ty, lerpColor(TEXT, 0xFFFFFFFF, ha), false);
             if (dragging == sl) {
-                int pw = vw + 6;
-                Paint.round(g, bx2 - 4 - pw, h.y1() - 9, bx2 - 1, h.y1() + 1, 0xFFF1F1F3);
-                Ui.draw(g, font, val, bx2 - 2 - pw + 3, h.y1() - 7, 0xFF07070A, false);
+                pill = sl;
+                pillText = val;
+                pillX = bx2;
+                pillY = h.y1();
+                pillW = vw + 6;
             } else {
                 Ui.draw(g, font, val, bx2 - 5 - vw, ty, lerpColor(0xFFC9C9CF, 0xFFFFFFFF, ha), false);
             }
@@ -802,7 +841,10 @@ public class Menu extends Screen {
         Ui.glow(g, font, title, (width - Ui.width(font, title)) / 2, sdY1 + 10, 0xFFFFFFFF, 1f);
         Paint.sweepLine(g, sdX1 + 10, sdX2 - 10, sdY1 + 26, 1f, LINE);
 
-        for (Hit h : hits) drawSetting(g, h, inside(mx, my, h.x1(), h.y1(), h.x2(), h.y2()), mx);
+        for (Hit h : hits) {
+            float ha = anim("sd:" + h.set().name(), inside(mx, my, h.x1(), h.y1(), h.x2(), h.y2()), 0.32f);
+            drawSetting(g, h, ha, mx);
+        }
 
         boolean hover = inside(mx, my, sdBtnX1, sdBtnY1, sdBtnX2, sdBtnY2);
         float ha = anim("sd:btn", hover, 0.34f);
@@ -840,6 +882,7 @@ public class Menu extends Screen {
         promptText = Text.s("");
         promptDone = null;
         if (done != null && !v.isEmpty()) done.accept(v);
+        markDirty();
     }
 
     private void cancelPrompt() {
@@ -966,6 +1009,7 @@ public class Menu extends Screen {
                         }
                         case 4 -> page = PAGE_DESTRUCT;
                     }
+                    markDirty();
                     return true;
                 }
             }
@@ -983,6 +1027,7 @@ public class Menu extends Screen {
                 ripple(mx, my);
                 if (hasSettings && (button == 1 || (button == 0 && onSign))) {
                     if (!OPEN.remove(m.name())) { OPEN.add(m.name()); ANIM.put("open:" + m.name(), 0f); }
+                    markDirty();
                 } else if (button == 0 || (button == 1 && !hasSettings)) {
                     m.toggle().run();
                     Store.save();
@@ -1080,6 +1125,7 @@ public class Menu extends Screen {
                 }
                 default -> { }
             }
+            markDirty();
             return true;
         }
         return true;
@@ -1094,13 +1140,15 @@ public class Menu extends Screen {
                 if (max <= 0) return true;
                 int off = scroll.getOrDefault(p.cat().name(), 0) - (int) Math.signum(scrollY) * rowH() * 2;
                 scroll.put(p.cat().name(), Math.max(0, Math.min(max, off)));
+                markDirty();
                 return true;
             }
         }
         if (page == PAGE_CONFIG) {
             int before = cfgScroll;
             cfgScroll -= (int) Math.signum(scrollY);
-            layoutConfig();
+            markDirty();
+            layout();
             if (cfgScroll != before) return true;
         }
         return super.mouseScrolled(mx, my, scrollX, scrollY);
