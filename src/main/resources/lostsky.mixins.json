@@ -1,0 +1,14 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "dev.lostsky.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": [
+    "EntityTickListMixin",
+    "ProjectileMixin",
+    "CameraMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

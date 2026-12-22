@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "lostsky",
+  "version": "1.1.0",
+  "name": "LostSky",
+  "description": "Client-side UI and quality of life additions.",
+  "icon": "assets/lostsky/icon.png",
+  "environment": "client",
+  "entrypoints": {
+    "preLaunch": ["dev.lostsky.core.Boot"],
+    "client": ["dev.lostsky.core.Core"]
+  },
+  "depends": { "fabricloader": ">=0.19.3", "minecraft": "26.2", "java": ">=25", "fabric-api": "*" }
+}

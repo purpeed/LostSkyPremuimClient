@@ -1,0 +1,66 @@
+plugins {
+    id 'net.fabricmc.fabric-loom' version '1.17-SNAPSHOT'
+}
+version = '1.1.0'
+group = 'dev.lostsky'
+
+base {
+    archivesName = 'LostSky'
+}
+
+dependencies {
+    minecraft 'com.mojang:minecraft:26.2'
+    implementation 'net.fabricmc:fabric-loader:0.19.3'
+    implementation 'net.fabricmc.fabric-api:fabric-api:0.156.0+26.2'
+}
+
+java {
+    toolchain.languageVersion = JavaLanguageVersion.of(25)
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.debug = false
+}
+
+jar {
+    manifest {
+        attributes(
+                'Main-Class': 'dev.lostsky.core.Launcher',
+                'Agent-Class': 'dev.lostsky.core.Hook',
+                'Can-Redefine-Classes': 'true',
+                'Can-Retransform-Classes': 'true'
+        )
+    }
+}
+
+tasks.register('printCp') {
+    doLast { println "CP=" + sourceSets.main.runtimeClasspath.asPath }
+}
+
+loom {
+    runs {
+        client {
+            vmArgs "-Xmx1G", "-Xms256m"
+            programArgs "--quickPlaySingleplayer", "New World"
+        }
+    }
+}
+
+// The injector window is loaded before any Minecraft class, so keep it at Java 8 bytecode and it
+// opens on much older runtimes than the game itself needs. It overwrites the same class files the
+// normal compile produced, so the jar only carries one copy of each.
+tasks.register('compileInjector', JavaCompile) {
+    dependsOn tasks.named('compileJava')
+    source = files(
+            'src/main/java/dev/lostsky/core/Launcher.java',
+            'src/main/java/dev/lostsky/core/Picker.java',
+            'src/main/java/dev/lostsky/core/Text.java')
+    classpath = files()
+    destinationDirectory = sourceSets.main.java.destinationDirectory
+    sourceCompatibility = '8'
+    targetCompatibility = '8'
+    options.compilerArgs.add('-Xlint:-options')
+    options.encoding = 'UTF-8'
+}
+
+tasks.named('classes') { dependsOn tasks.named('compileInjector') }
