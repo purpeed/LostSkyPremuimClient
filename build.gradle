@@ -8,6 +8,15 @@ base {
     archivesName = 'LostSky'
 }
 
+// Uncomment to keep every intermediate jar off the OneDrive-synced Desktop:
+// layout.buildDirectory = new File(System.getProperty('java.io.tmpdir'), "lostsky-build")
+
+repositories {
+    maven { url = 'https://maven.fabricmc.net/' }
+    mavenCentral()
+    maven { url = 'https://libraries.minecraft.net/' }
+}
+
 dependencies {
     minecraft 'com.mojang:minecraft:26.2'
     implementation 'net.fabricmc:fabric-loader:0.19.3'
@@ -23,6 +32,10 @@ tasks.withType(JavaCompile).configureEach {
 }
 
 jar {
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+
     manifest {
         attributes(
                 'Main-Class': 'dev.lostsky.core.Launcher',
@@ -30,6 +43,74 @@ jar {
                 'Can-Redefine-Classes': 'true',
                 'Can-Retransform-Classes': 'true'
         )
+    }
+}
+
+tasks.named('jar') {
+    doFirst {
+        def dir = layout.buildDirectory.dir('libs').get().asFile
+        dir.listFiles()?.each { f ->
+            if (f.name.endsWith('.tmp')) {
+                f.setWritable(true)
+                f.delete()
+            }
+        }
+        archiveFile.get().asFile.delete()
+    }
+}
+
+// Loom rewrites MANIFEST.MF in place: it writes a sibling .tmp and then renames it over the
+// jar. Defender / OneDrive / an open archive tool grab a handle on the jar that Gradle just
+// created, and the rename dies with a Windows sharing violation. The jar is already complete
+// at that point and the rewrite is idempotent, so retry the action instead of failing.
+project.afterEvaluate {
+    // Gradle wraps task actions in AbstractTask$TaskActionWrapper, so unwrap to identify it.
+    def unwrap = { Object a ->
+        def c = a.getClass()
+        while (c != null) {
+            try {
+                def f = c.getDeclaredField('action')
+                f.setAccessible(true)
+                def v = f.get(a)
+                if (v instanceof Action) return v
+            } catch (NoSuchFieldException ignored) {
+                // keep walking up
+            }
+            c = c.getSuperclass()
+        }
+        return null
+    }
+
+    def jarTask = tasks.named('jar').get()
+    int index = -1
+    jarTask.actions.eachWithIndex { a, i ->
+        def real = unwrap(a)
+        if (real != null && real.getClass().name.contains('ManifestModificationAction')) index = i
+    }
+
+    if (index < 0) {
+        logger.lifecycle('LostSky: Loom manifest action not found on :jar, retry wrapper skipped')
+        return
+    }
+
+    def original = jarTask.actions.remove(index)
+
+    jarTask.doLast { t ->
+        File out = t.archiveFile.get().asFile
+        File tmp = new File(out.parentFile, out.name + '.tmp')
+
+        for (int attempt = 1; ; attempt++) {
+            try {
+                original.execute(t)
+                return
+            } catch (Exception e) {
+                if (attempt >= 60) throw e
+                logger.lifecycle("LostSky: manifest rename blocked (attempt ${attempt}), retrying")
+                tmp.setWritable(true)
+                tmp.delete()
+                Thread.sleep(200L * Math.min(attempt, 10))
+            }
+        }
     }
 }
 
@@ -41,7 +122,7 @@ loom {
     runs {
         client {
             vmArgs "-Xmx1G", "-Xms256m"
-            programArgs "--quickPlaySingleplayer", "New World"
+            programArgs "--quickQuickSingleplayer", "New World"
         }
     }
 }

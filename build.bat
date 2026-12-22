@@ -16,10 +16,18 @@ if not exist "%GRADLE%" (
     del ".tools\gradle.zip"
 )
 
-call "%GRADLE%" build || goto :fail
+if exist "build\libs" (
+    del /q "build\libs\*.tmp" 2>nul
+    del /q "build\libs\*.jar" 2>nul
+)
+
+call "%GRADLE%" build --stacktrace || goto :fail
+
+if not exist "dist" mkdir "dist"
+copy /y "build\libs\LostSky-1.1.0.jar" "dist\LostSky-1.1.0.jar" >nul
 
 echo.
-echo Done. Your jar is in build\libs
+echo Done. Your jar is in dist
 pause
 exit /b 0
 
