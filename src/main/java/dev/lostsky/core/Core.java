@@ -102,6 +102,20 @@ public class Core implements ClientModInitializer {
     public static boolean maceSwitchBack = false;
     public static boolean skipImmune = true;   // never swing at players that can't take damage right now
 
+    // Breach Swap: your own click stays the trigger, the module only puts a Breach mace in the
+    // hand for that one hit and swaps back afterwards. Players, armor stands and the two mob
+    // toggles decide who it is worth doing for.
+    public static boolean breachOn = false;
+    public static boolean breachPlayers = true, breachMobs = false, breachAnimals = false;
+    public static boolean breachFallOnly = true;   // Breach only pays off on a fall smash
+    public static boolean breachAnyMace = false;   // accept a plain mace when no Breach one is around
+    public static boolean breachSwitchBack = true;
+    public static int breachReturnDelay = 1;       // ticks on the mace before switching back
+    public static int breachKey = GLFW.GLFW_KEY_UNKNOWN;
+    private static int breachTicks = 0;
+    private static int breachReturn = -1;
+    private static boolean breachWas = false;
+
     // Hitbox expander: grows entity AABBs used by the mod's combat raycast
     public static boolean hbOn = false;
     public static int hbPad = 5;        // tenths of a block (0.5 default)
@@ -272,7 +286,7 @@ public class Core implements ClientModInitializer {
         boolean resetConfig = full && sdResetConfig;
         boolean keepConfig = !resetConfig && !sdSaveConfig;
         destructed = true;
-        enabled = tbOn = autoMace = orbOn = slamOn = lungeEnabled = axeSpam = hbOn = rgOn = pearlOn = freecamOn = maceSpam = maceServerTick = maceSwitchBack = false;
+        enabled = tbOn = autoMace = orbOn = slamOn = lungeEnabled = axeSpam = hbOn = rgOn = pearlOn = freecamOn = maceSpam = maceServerTick = maceSwitchBack = breachOn = false;
         showFps = showCoords = showKeys = showSign = showModules = showTarget = showPlayers = false;
         // the HUD element is removed from the registry, not just hidden
         try {
@@ -903,6 +917,11 @@ public class Core implements ClientModInitializer {
             if (trigger && !triggerWas && mc.gui.screen() == null) tbOn = !tbOn;
             triggerWas = trigger;
 
+            boolean breachHeld = down(win, breachKey);
+            boolean breachTog = breachHeld && !breachWasKey && mc.gui.screen() == null;
+            breachWasKey = breachHeld;
+            if (breachTog) breachOn = !breachOn;
+
             boolean lungeHeld = down(win, lungeKey);
             boolean lunge = lungeHeld && !lungeWas && mc.gui.screen() == null;
             lungeWas = lungeHeld;
@@ -920,6 +939,7 @@ public class Core implements ClientModInitializer {
             freecamTick(mc);
             if (lungeTick(mc, lunge, lungeHeld)) return;
             if (pearlBusy(mc)) return;
+            breachTick(mc);
             if (slamTick(mc)) return;
             tick(mc);
             maceTick(mc);
@@ -948,7 +968,7 @@ public class Core implements ClientModInitializer {
     private static ClientTickEvents.StartTick tickHandler, hideHandler;
     private static ClientTickEvents.EndTick endTickHandler;
 
-    private static boolean menuWas, triggerWas, destructWas, lungeWas, pearlWas, freecamWas;
+    private static boolean menuWas, triggerWas, destructWas, lungeWas, pearlWas, freecamWas, breachWasKey;
 
     private static boolean down(Window win, int key) {
         if (win == null || key == GLFW.GLFW_KEY_UNKNOWN) return false;
@@ -1564,6 +1584,83 @@ public class Core implements ClientModInitializer {
         if (switched) {
             maceSwitchTicks = 1; // switch back next tick
         }
+    }
+
+    // Breach level on a stack, 0 when it has none. The resource key is matched on its text form,
+    // which needs no registry, no accessor and no enchantment class name in the jar.
+    private static int breachLevel(ItemStack stack) {
+        if (stack == null || stack.isEmpty()) return 0;
+        try {
+            for (var e : stack.getEnchantments().entrySet()) {
+                if (String.valueOf(e.getKey()).contains("breach")) return e.getValue();
+            }
+        } catch (Throwable ignored) {
+        }
+        return 0;
+    }
+
+    // best Breach mace in the hotbar, plain maces only when "Any mace" is on
+    private static int findBreachSlot(Minecraft mc) {
+        int best = -1, bestLvl = 0;
+        for (int i = 0; i < 9; i++) {
+            ItemStack s = mc.player.getInventory().getItem(i);
+            if (s.isEmpty() || !s.is(Items.MACE)) continue;
+            int lvl = breachLevel(s);
+            if (lvl > bestLvl || (best == -1 && breachAnyMace)) {
+                best = i;
+                bestLvl = lvl;
+            }
+        }
+        return best;
+    }
+
+    private static boolean breachValid(LivingEntity e) {
+        if (e instanceof Player || e instanceof ArmorStand) return breachPlayers;
+        MobCategory c = e.getType().getCategory();
+        return (breachMobs && c == MobCategory.MONSTER) || (breachAnimals && c == MobCategory.CREATURE);
+    }
+
+    // A press edge swaps to the Breach mace, the click itself is left to the game, the slot comes
+    // back after the delay. Anything else already owning the hotbar wins.
+    private void breachTick(Minecraft mc) {
+        if (mc.player == null || mc.gameMode == null) {
+            breachTicks = 0;
+            breachReturn = -1;
+            breachWas = false;
+            return;
+        }
+        boolean held = mc.options.keyAttack.isDown();
+        boolean press = held && !breachWas;
+        breachWas = held;
+
+        if (breachTicks > 0) {
+            if (--breachTicks == 0) {
+                if (breachSwitchBack && breachReturn >= 0 && breachReturn < 9) {
+                    mc.player.getInventory().setSelectedSlot(breachReturn);
+                }
+                breachReturn = -1;
+            }
+            return;
+        }
+
+        if (!breachOn || !press) return;
+        if (mc.gui.screen() != null || !mc.isWindowActive() || mc.player.isUsingItem()) return;
+        if (breachFallOnly && !isFalling(mc)) return;
+        if (returnSlot != -1 || slamStage > 0) return;  // shield break / stun slam own the slot
+        if (mc.player.getMainHandItem().is(Items.MACE)
+                && (breachAnyMace || breachLevel(mc.player.getMainHandItem()) > 0)) return;
+
+        EntityHitResult hit = combatHit(mc);
+        if (hit == null || !(hit.getEntity() instanceof LivingEntity target)) return;
+        if (!target.isAlive() || immune(target) || !breachValid(target)) return;
+        if (target instanceof Player p && p.isBlocking() && isFacingMe(p, mc.player)) return;
+
+        int slot = findBreachSlot(mc);
+        if (slot == -1) return;
+
+        breachReturn = mc.player.getInventory().getSelectedSlot();
+        mc.player.getInventory().setSelectedSlot(slot);
+        breachTicks = Math.max(1, breachReturnDelay);
     }
 
     // hold left click with an end crystal: place on obsidian/bedrock, then break

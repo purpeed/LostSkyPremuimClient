@@ -12,18 +12,38 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.phys.EntityHitResult;
 
 final class Overlay {
-    static final String[] NAMES = {Text.s("V2F0ZXJtYXJr"), Text.s("Q29vcmRpbmF0ZXM="), Text.s("S2V5c3Ryb2tlcw=="), Text.s("TW9kdWxlIExpc3Q="), Text.s("VGFyZ2V0IEluZm8="), Text.s("TmVhcmJ5IFBsYXllcnM=")};
+    static final String[] NAMES = {Text.s("V2F0ZXJtYXJr"), Text.s("Q29vcmRpbmF0ZXM="), Text.s("S2V5c3Ryb2tlczs="), Text.s("TW9kdWxlIExpc3Q="), Text.s("VGFyZ2V0IEluZm8="), Text.s("TmVhcmJ5IFBsYXllcnM=")};
     static final int COUNT = NAMES.length;
     private static final int TARGET_W = 132, TARGET_H = 52, LIST_W = 150, LIST_ROW = 14, LIST_MAX = 5;
     private static final EquipmentSlot[] ARMOR = {EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET};
     private static final String[] ARMOR_LABEL = {Text.s("SA=="), Text.s("Qw=="), Text.s("TA=="), Text.s("Qg==")};
 
+    // per element intro (slide + fade) and per row/value smoothing
+    private static final float[] IN = new float[COUNT];
+    private static final java.util.Map<String, Float> SMOOTH = new java.util.HashMap<>();
+    private static long lastFrame = System.currentTimeMillis();
+    private static float dt = 1f;
+
     static void wipeRuntime() {
         for (int i = 0; i < NAMES.length; i++) NAMES[i] = "";
         for (int i = 0; i < ARMOR_LABEL.length; i++) ARMOR_LABEL[i] = "";
+        SMOOTH.clear();
     }
     private static final int[] DEF_X = {4, 4, 4, 100000, 4, 4};
     private static final int[] DEF_Y = {4, 24, 43, 4, 125, 170};
+
+    private static void frame() {
+        long now = System.currentTimeMillis();
+        dt = Math.min(4f, Math.max(0.4f, (now - lastFrame) / 16.666f));
+        lastFrame = now;
+    }
+
+    private static float smooth(String key, float target, float speed) {
+        float cur = SMOOTH.getOrDefault(key, target);
+        cur = Paint.approach(cur, target, dt, speed);
+        SMOOTH.put(key, cur);
+        return cur;
+    }
 
     // ---- positions (saved in the config through the public fields in Core) ----
 
@@ -104,11 +124,18 @@ final class Overlay {
         if (Core.destructed) return;
         Minecraft mc = Minecraft.getInstance();
         if (mc.player == null || mc.gui.screen() instanceof Editor) return;
+        frame();
         for (int i = 0; i < COUNT; i++) {
-            if (!visible(i)) continue;
+            boolean want = visible(i);
             // ghost keeps every other element off screen; the enabled module list stays visible
-            if (Core.ghost && i != 3) continue;
-            drawElem(g, mc, i, left(mc, i, g.guiWidth(), false), top(mc, i, g.guiHeight(), false), false);
+            if (Core.ghost && i != 3) want = false;
+            IN[i] = Paint.approach(IN[i], want ? 1f : 0f, dt, 0.28f);
+            if (IN[i] < 0.02f) continue;
+            int s = size(mc, i, false)[0];
+            float e = Paint.easeOut(IN[i]);
+            // slide in from the nearest horizontal edge
+            int shift = Math.round((1f - e) * (left(mc, i, g.guiWidth(), false) < g.guiWidth() / 2 ? -14 : 14));
+            drawElem(g, mc, i, left(mc, i, g.guiWidth(), false) + shift, top(mc, i, g.guiHeight(), false), false, e);
         }
     }
 
@@ -136,20 +163,25 @@ final class Overlay {
     }
 
     static void drawElem(GuiGraphicsExtractor g, Minecraft mc, int i, int x, int y, boolean editor) {
+        drawElem(g, mc, i, x, y, editor, 1f);
+    }
+
+    static void drawElem(GuiGraphicsExtractor g, Minecraft mc, int i, int x, int y, boolean editor, float a) {
         switch (i) {
-            case 0 -> watermark(g, mc, x, y, editor);
+            case 0 -> watermark(g, mc, x, y, editor, a);
             case 1 -> {
                 String pos = coords(mc);
                 Paint.panel(g, x, y, x + 16 + Ui.width(mc.font, pos), y + 15);
-                Ui.draw(g, mc.font, pos, x + 6, y + 4, 0xFFF2F2F3, true);
+                Paint.sweepLine(g, x + 4, x + 12 + Ui.width(mc.font, pos), y, 1f, 0x60FFFFFF);
+                Ui.draw(g, mc.font, pos, x + 6, y + 4, 0xFFF2F2F3, true, a);
             }
-            case 2 -> keys(g, mc, x, y);
-            case 3 -> modules(g, mc, x + size(mc, 3, editor)[0], y, editor);
+            case 2 -> keys(g, mc, x, y, a);
+            case 3 -> modules(g, mc, x + size(mc, 3, editor)[0], y, editor, a);
             case 4 -> {
                 Player t = editor ? mc.player : findTarget(mc);
-                if (t != null) target(g, mc, x, y, t);
+                if (t != null) target(g, mc, x, y, t, a);
             }
-            default -> players(g, mc, x, y, editor);
+            default -> players(g, mc, x, y, editor, a);
         }
     }
 
@@ -160,47 +192,39 @@ final class Overlay {
         return title + info;
     }
 
-    private static void watermark(GuiGraphicsExtractor g, Minecraft mc, int x, int y, boolean editor) {
+    private static void watermark(GuiGraphicsExtractor g, Minecraft mc, int x, int y, boolean editor, float a) {
         boolean sign = Core.showSign || (editor && !Core.showFps);
         String title = sign ? Text.s("TE9TVFNLWQ==") : Text.s("");
         String info = Core.showFps ? (sign ? Text.s("ICA=") : Text.s("")) + mc.getFps() + Text.s("IGZwcw==") : Text.s("");
         int w = Ui.width(mc.font, title + info) + 12;
         Paint.panel(g, x, y, x + w, y + 16);
+        Paint.sheen(g, x, y, x + w, y + 16, (System.currentTimeMillis() % 4200) / 4200f, 26);
         Paint.waveLine(g, x + 2, x + w - 2, y);
-        Ui.draw(g, mc.font, title, x + 6, y + 5, Paint.accent(0), true);
-        Ui.draw(g, mc.font, info, x + 6 + Ui.width(mc.font, title), y + 5, 0xFF9A9AA2, true);
+        Ui.glow(g, mc.font, title, x + 6, y + 5, Paint.accent(0), a);
+        Ui.draw(g, mc.font, info, x + 6 + Ui.width(mc.font, title), y + 5, 0xFF9A9AA2, true, a);
     }
 
     private static String coords(Minecraft mc) {
         return Text.s("WFlaIA==") + mc.player.getBlockX() + Text.s("IA==") + mc.player.getBlockY() + Text.s("IA==") + mc.player.getBlockZ();
     }
 
-    private static void keys(GuiGraphicsExtractor g, Minecraft mc, int x, int y) {
+    private static void keys(GuiGraphicsExtractor g, Minecraft mc, int x, int y, float a) {
         var o = mc.options;
-        key(g, mc, Text.s("Vw=="), o.keyUp, x + 20, y, 18);
-        key(g, mc, Text.s("QQ=="), o.keyLeft, x, y + 20, 18);
-        key(g, mc, Text.s("Uw=="), o.keyDown, x + 20, y + 20, 18);
-        key(g, mc, Text.s("RA=="), o.keyRight, x + 40, y + 20, 18);
-        key(g, mc, Text.s("TE1C"), o.keyAttack, x, y + 40, 28);
-        key(g, mc, Text.s("Uk1C"), o.keyUse, x + 30, y + 40, 28);
-        key(g, mc, Text.s("U1BBQ0U="), o.keyJump, x, y + 60, 58);
+        key(g, mc, Text.s("Vw=="), o.keyUp, x + 20, y, 18, a);
+        key(g, mc, Text.s("QQ=="), o.keyLeft, x, y + 20, 18, a);
+        key(g, mc, Text.s("Uw=="), o.keyDown, x + 20, y + 20, 18, a);
+        key(g, mc, Text.s("RA=="), o.keyRight, x + 40, y + 20, 18, a);
+        key(g, mc, Text.s("TE1C"), o.keyAttack, x, y + 40, 28, a);
+        key(g, mc, Text.s("Uk1C"), o.keyUse, x + 30, y + 40, 28, a);
+        key(g, mc, Text.s("U1BBQ0U="), o.keyJump, x, y + 60, 58, a);
     }
 
-    private static void key(GuiGraphicsExtractor g, Minecraft mc, String label, KeyMapping k, int x, int y, int w) {
+    private static void key(GuiGraphicsExtractor g, Minecraft mc, String label, KeyMapping k, int x, int y, int w, float a) {
         boolean down = k.isDown() || (k == mc.options.keyAttack
                 && System.currentTimeMillis() - Core.lungeClickAt < 150);
-        // 3D keycap: raised face over a dark side, pressed keys sink and glow
-        if (down) {
-            int c = Paint.accent(x / 10);
-            Paint.raised(g, x, y + 2, x + w, y + 18, 0xFFFFFFFF, 0xFF8E8E96, 0x99FFFFFF);
-            Paint.gloss(g, x, y + 2, x + w, y + 18);
-            Ui.draw(g, mc.font, label, x + (w - Ui.width(mc.font, label)) / 2, y + 7, 0xFF08080A, false);
-        } else {
-            Paint.shadow(g, x, y + 2, x + w, y + 18, 2, 0, 1, 0x10);
-            Paint.round(g, x, y + 2, x + w, y + 18, 0xF0030304);
-            Paint.raised(g, x, y, x + w, y + 16, 0xF01D1D22, 0xF00A0A0D, 0x33FFFFFF);
-            Ui.draw(g, mc.font, label, x + (w - Ui.width(mc.font, label)) / 2, y + 4, 0xFFECECEF, true);
-        }
+        float press = smooth("k:" + label, down ? 1f : 0f, 0.55f);
+        if (press > 0.02f) Paint.glow(g, x, y + 1, x + w, y + 17, 0xFFFFFFFF, 2, Math.round(50 * press * a));
+        Ui.keycap(g, mc.font, label, x, y, x + w, y + 16, press, a);
     }
 
     // enabled features, longest first, right aligned to `right`
@@ -210,6 +234,7 @@ final class Overlay {
         if (Core.slamOn) on.add(Text.s("U3R1biBTbGFt"));
         if (Core.tbOn) on.add(Text.s("VHJpZ2dlciBCb3Q="));
         if (Core.autoMace) on.add(Text.s("QXV0byBNYWNl"));
+        if (Core.breachOn) on.add(Text.s("QnJlYWNoIFN3YXA="));
         if (Core.lungeEnabled) on.add(Text.s("THVuZ2U="));
         if (Core.orbOn) on.add(Text.s("Q2xpY2sgQ3J5c3RhbA=="));
         if (Core.hbOn) on.add(Text.s("SGl0Ym94"));
@@ -220,17 +245,24 @@ final class Overlay {
         return on;
     }
 
-    private static void modules(GuiGraphicsExtractor g, Minecraft mc, int right, int y, boolean editor) {
+    private static void modules(GuiGraphicsExtractor g, Minecraft mc, int right, int y, boolean editor, float a) {
         List<String> on = modules(mc, editor);
         for (int i = 0; i < on.size(); i++) {
-            int x = right - Ui.width(mc.font, on.get(i)) - 8;
+            String name = on.get(i);
+            // each row slides in from the right, staggered by its index
+            float row = Paint.approach(SMOOTH.getOrDefault("row:" + name, 0f), 1f, dt, 0.30f);
+            SMOOTH.put("row:" + name, row);
+            float e = Paint.easeOutBack(row);
+            int slide = Math.round((1f - e) * 22);
+            int x = right - Ui.width(mc.font, name) - 8 + slide;
             int c = Paint.accent(i * 3);
-            g.fillGradient(x, y, right, y + 12, 0xE0121215, 0xE0050506);
-            g.fill(x, y, right, y + 1, 0x30FFFFFF);
-            g.fill(x, y + 11, right, y + 12, 0x80000000);
-            g.fill(right - 5, y, right - 2, y + 12, Paint.alpha(c, 0x28)); // glow beside the bar
-            g.fillGradient(right - 2, y, right, y + 12, Paint.lighten(c, 0.3f), Paint.darken(c, 0.3f));
-            Ui.draw(g, mc.font, on.get(i), x + 3, y + 2, Paint.accent(i * 3), true);
+            int rowA = Math.round(255 * a * Paint.clamp01(row));
+            g.fillGradient(x, y, right + slide, y + 12, 0xE0121215, 0xE0050506);
+            g.fill(x, y, right + slide, y + 1, 0x30FFFFFF);
+            g.fill(x, y + 11, right + slide, y + 12, 0x80000000);
+            g.fill(right - 5 + slide, y, right - 2 + slide, y + 12, Paint.alpha(c, 40));
+            g.fillGradient(right - 2 + slide, y, right + slide, y + 12, Paint.lighten(c, 0.3f), Paint.darken(c, 0.3f));
+            Ui.draw(g, mc.font, name, x + 3, y + 2, Paint.alpha(c, rowA), true);
             y += 12;
         }
     }
@@ -266,49 +298,60 @@ final class Overlay {
         return Paint.mix(0xFF74747C, 0xFFF7F7F8, Math.max(0, Math.min(1, hp / Math.max(1, max))));
     }
 
-    private static void target(GuiGraphicsExtractor g, Minecraft mc, int x, int y, Player t) {
+    private static void target(GuiGraphicsExtractor g, Minecraft mc, int x, int y, Player t, float a) {
         Paint.panel(g, x, y, x + TARGET_W, y + TARGET_H);
+        Paint.brackets(g, x + 2, y + 2, x + TARGET_W - 2, y + TARGET_H - 2, 5, Paint.alpha(0xFFFFFFFF, Math.round(70 * a)));
         Paint.waveLine(g, x + 2, x + TARGET_W - 2, y);
         float hp = t.getHealth(), max = Math.max(1, t.getMaxHealth()), abs = t.getAbsorptionAmount();
+        // the bar and the number both ease towards the real value
+        float shown = smooth("hp", Math.min(1, hp / max), 0.22f);
         String hpText = String.format(Text.s("JS4xZg=="), hp) + (abs > 0 ? Text.s("ICs=") + Math.round(abs) : Text.s(""));
-        Ui.draw(g, mc.font, t.getName().getString(), x + 6, y + 5, 0xFFFFFFFF, true);
-        Ui.draw(g, mc.font, hpText, x + TARGET_W - 6 - Ui.width(mc.font, hpText), y + 5, healthColor(hp, max), true);
+        Ui.draw(g, mc.font, t.getName().getString(), x + 6, y + 5, 0xFFFFFFFF, true, a);
+        Ui.draw(g, mc.font, hpText, x + TARGET_W - 6 - Ui.width(mc.font, hpText), y + 5, healthColor(hp, max), true, a);
 
         int bx = x + 6, bw = TARGET_W - 12, by = y + 17;
-        float frac = Math.min(1, hp / max);
         Paint.inset(g, bx, by, bx + bw, by + 9, 0xFF0A0A0C);
         int c = healthColor(hp, max);
-        int fw = Math.round((bw - 2) * frac);
-        if (fw > 0) g.fillGradient(bx + 1, by + 1, bx + 1 + fw, by + 8, Paint.lighten(c, 0.2f), Paint.darken(c, 0.2f));
+        int fw = Math.round((bw - 2) * shown);
+        if (fw > 0) {
+            g.fillGradient(bx + 1, by + 1, bx + 1 + fw, by + 8, Paint.lighten(c, 0.2f), Paint.darken(c, 0.2f));
+            g.fill(bx + 1, by + 1, bx + 1 + fw, by + 2, 0x55FFFFFF);
+        }
         if (abs > 0) g.fill(bx + 1, by + 1, bx + 1 + Math.round((bw - 2) * Math.min(1, abs / max)), by + 3, 0x99FFFFFF);
 
-        Ui.draw(g, mc.font, Text.s("QVJNIA==") + t.getArmorValue(), bx, y + 31, 0xFFB0B0B8, true);
+        Ui.draw(g, mc.font, Text.s("QVJNIA==") + t.getArmorValue(), bx, y + 31, 0xFFB0B0B8, true, a);
         for (int i = 0; i < ARMOR.length; i++) {
             ItemStack s = t.getItemBySlot(ARMOR[i]);
             int sx = bx + 46 + i * 18;
             float dur = s.isEmpty() || s.getMaxDamage() <= 0 ? (s.isEmpty() ? 0 : 1)
                     : 1 - (float) s.getDamageValue() / s.getMaxDamage();
+            float durShown = smooth("dur:" + i, dur, 0.22f);
             Ui.draw(g, mc.font, ARMOR_LABEL[i], sx + (14 - Ui.width(mc.font, ARMOR_LABEL[i])) / 2, y + 30,
-                    s.isEmpty() ? 0xFF55555F : 0xFFFFFFFF, true);
+                    s.isEmpty() ? 0xFF55555F : 0xFFFFFFFF, true, a);
             Paint.inset(g, sx, y + 41, sx + 14, y + 46, 0xFF0A0A0C);
-            int dw = Math.round(12 * dur);
+            int dw = Math.round(12 * durShown);
             if (dw > 0) g.fill(sx + 1, y + 42, sx + 1 + dw, y + 45, healthColor(dur, 1));
         }
     }
 
-    private static void players(GuiGraphicsExtractor g, Minecraft mc, int x, int y, boolean editor) {
+    private static void players(GuiGraphicsExtractor g, Minecraft mc, int x, int y, boolean editor, float a) {
         List<Player> rows = rows(mc, editor);
         if (rows.isEmpty()) return;
         Paint.panel(g, x, y, x + LIST_W, y + rows.size() * LIST_ROW + 6);
+        Paint.waveLine(g, x + 2, x + LIST_W - 2, y);
         for (int i = 0; i < rows.size(); i++) {
             Player p = rows.get(i);
+            float row = Paint.approach(SMOOTH.getOrDefault("p:" + i, 0f), 1f, dt, 0.28f);
+            SMOOTH.put("p:" + i, row);
             int ry = y + 4 + i * LIST_ROW;
+            int ra = Math.round(255 * a * Paint.clamp01(row));
             String name = p.getName().getString();
             if (name.length() > 10) name = name.substring(0, 10);
             String stats = Math.round(p.getHealth() + p.getAbsorptionAmount()) + Text.s("aHAgIA==") + p.getArmorValue() + Text.s("YQ==");
-            Ui.draw(g, mc.font, name, x + 6, ry + 2, 0xFFFFFFFF, true);
+            Ui.draw(g, mc.font, name, x + 6, ry + 2, Paint.alpha(0xFFFFFFFF, ra), true);
             Ui.draw(g, mc.font, stats, x + LIST_W - 6 - Ui.width(mc.font, stats), ry + 2,
-                    healthColor(p.getHealth(), p.getMaxHealth()), true);
+                    Paint.alpha(healthColor(p.getHealth(), p.getMaxHealth()), ra), true);
+            if (i < rows.size() - 1) g.fill(x + 6, ry + 13, x + LIST_W - 6, ry + 14, Paint.alpha(0xFFFFFFFF, Math.round(12 * a)));
         }
     }
 }
